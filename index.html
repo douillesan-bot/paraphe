@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#173f5f">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Paraphe">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" id="appleIcon">
+<title>Paraphe, signer un PDF</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{display:flex;flex-direction:column;background:#dfe5ea;color:#14212b;font-family:system-ui,sans-serif}
+header,nav{background:#173f5f;color:#fff;display:flex;gap:8px;align-items:center;justify-content:space-between}
+header{padding:calc(8px + env(safe-area-inset-top)) 12px 8px}
+nav{flex-wrap:wrap;justify-content:center;padding:8px 8px calc(8px + env(safe-area-inset-bottom))}
+button,.btn{min-height:44px;min-width:44px;padding:0 14px;border:0;border-radius:8px;background:#fff;color:#173f5f;font:600 15px system-ui;display:inline-flex;align-items:center;justify-content:center}
+button:disabled{opacity:.4}
+main{flex:1;overflow:auto;padding:56px 12px 40px}
+#empty{text-align:center;margin-top:20vh}
+#page{position:relative;margin:auto;width:max-content}
+#page canvas{display:block;background:#fff;box-shadow:0 2px 12px #0004}
+.item{position:absolute;outline:1px dashed #1679c5}
+.sig{touch-action:none}
+.sig img{display:block;width:100%;pointer-events:none}
+.text .edit{font-family:Arial,Helvetica,sans-serif;line-height:1.2;white-space:pre;min-width:1em;outline:0;color:#000}
+.tools{position:absolute;bottom:100%;left:0;display:flex;gap:4px;padding-bottom:4px}
+.tools>*,.del,.grip{width:36px;height:36px;min-width:36px;min-height:36px;padding:0;border-radius:18px;background:#173f5f;color:#fff;display:flex;align-items:center;justify-content:center;touch-action:none;user-select:none;-webkit-user-select:none}
+.del{position:absolute;top:-18px;right:-18px;background:#b3261e}
+.grip{position:absolute;right:-18px;bottom:-18px}
+dialog{margin:auto;width:min(94vw,520px);border:0;border-radius:12px;padding:12px}
+dialog::backdrop{background:#000a}
+#pad{width:100%;height:240px;border:2px dashed #789;border-radius:8px;touch-action:none}
+.row{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;margin-top:10px}
+.row button{background:#173f5f;color:#fff}
+#print{display:none}
+@media print{
+  @page{margin:0}
+  html,body{height:auto;display:block;background:#fff}
+  body>*{display:none!important}
+  body>#print{display:block!important}
+  #print img{display:block;margin:auto;max-width:100%;max-height:99vh;break-after:page}
+  #print img:last-child{break-after:auto}
+}
+</style>
+</head>
+<body>
+<header>
+  <strong>Paraphe</strong>
+  <label class="btn">Ouvrir un PDF<input id="file" type="file" accept="application/pdf" hidden></label>
+</header>
+<main id="main">
+  <p id="empty">Ouvrez un PDF pour le remplir et le signer.</p>
+  <div id="page"></div>
+</main>
+<nav>
+  <button id="prev" disabled aria-label="Page précédente">‹</button>
+  <span id="num">0 / 0</span>
+  <button id="next" disabled aria-label="Page suivante">›</button>
+  <button id="addText" disabled>Texte</button>
+  <button id="sign" disabled>Signer</button>
+  <button id="done" disabled>Terminer</button>
+</nav>
+
+<dialog id="signBox">
+  <p>Signez avec le doigt</p>
+  <canvas id="pad"></canvas>
+  <div class="row">
+    <button id="cancel">Annuler</button>
+    <button id="clear">Effacer</button>
+    <button id="insert">Insérer</button>
+  </div>
+</dialog>
+<dialog id="outBox">
+  <p>Votre PDF est prêt.</p>
+  <div class="row">
+    <button id="download">Télécharger</button>
+    <button id="share">Partager</button>
+    <button id="printBtn">Imprimer</button>
+    <button id="close">Fermer</button>
+  </div>
+</dialog>
+<div id="print"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/signature_pad@4.1.7/dist/signature_pad.umd.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+let bytes, pdf, current = 1, items = [], name = 'document.pdf', output, job = 0;
+const openPdf = data => pdfjsLib.getDocument({data: data.slice(), isEvalSupported: false}).promise;
+const clamp = (v, min, max) => Math.max(min, Math.min(v, max));
+
+$('file').onchange = async e => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  if (items.length && !confirm('Abandonner les ajouts en cours ?')) return;
+  try {
+    const data = new Uint8Array(await f.arrayBuffer());
+    const doc = await openPdf(data);
+    bytes = data; pdf = doc; name = f.name; items = []; current = 1;
+    $('empty').hidden = true;
+    ['addText', 'sign', 'done'].forEach(id => $(id).disabled = false);
+    await render();
+  } catch (err) { alert('Impossible d’ouvrir ce PDF : ' + err.message); }
+};
+
+async function render() {
+  const id = ++job, n = current;
+  const page = await pdf.getPage(n);
+  const base = page.getViewport({scale: 1});
+  const width = $('main').clientWidth - 24;
+  const vp = page.getViewport({scale: width / base.width});
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  const c = document.createElement('canvas');
+  c.width = vp.width * dpr; c.height = vp.height * dpr;
+  c.style.width = vp.width + 'px'; c.style.height = vp.height + 'px';
+  await page.render({canvasContext: c.getContext('2d'), viewport: vp, transform: [dpr,0,0,dpr,0,0]}).promise;
+  if (id !== job) return;
+  $('page').replaceChildren(c);
+  items.filter(i => i.page === n).forEach(show);
+  $('num').textContent = n + ' / ' + pdf.numPages;
+  $('prev').disabled = n === 1;
+  $('next').disabled = n === pdf.numPages;
+}
+$('prev').onclick = () => { if (current > 1) { current--; render(); } };
+$('next').onclick = () => { if (current < pdf.numPages) { current++; render(); } };
+let lastWidth = innerWidth;
+addEventListener('resize', () => {
+  if (pdf && innerWidth !== lastWidth) { lastWidth = innerWidth; render(); }
+});
+
+// Glisser au doigt (et à la souris pour tester sur ordinateur)
+function drag(el, start) {
+  const begin = (p, touch) => {
+    const move = start(), x = p.clientX, y = p.clientY;
+    const onMove = e => {
+      e.preventDefault();
+      const q = touch ? [...e.touches].find(t => t.identifier === p.identifier) : e;
+      if (q) move(q.clientX - x, q.clientY - y);
+    };
+    const type = touch ? 'touchmove' : 'mousemove';
+    const ends = touch ? ['touchend', 'touchcancel'] : ['mouseup'];
+    const stop = () => {
+      document.removeEventListener(type, onMove);
+      ends.forEach(n => document.removeEventListener(n, stop));
+    };
+    document.addEventListener(type, onMove, {passive: false});
+    ends.forEach(n => document.addEventListener(n, stop));
+  };
+  ['touchstart', 'mousedown'].forEach(type => el.addEventListener(type, e => {
+    if (e.target.closest('button')) return;
+    e.preventDefault(); e.stopPropagation();
+    document.activeElement.blur();
+    type === 'touchstart' ? begin(e.changedTouches[0], true) : begin(e, false);
+  }, {passive: false}));
+}
+
+function node(tag, cls, parent, text = '') {
+  const el = document.createElement(tag);
+  el.className = cls; el.textContent = text; parent.append(el);
+  return el;
+}
+
+function show(it) {
+  const page = $('page'), W = page.clientWidth, H = page.clientHeight;
+  const box = node('div', 'item ' + it.type, page);
+  const place = () => { box.style.left = it.x * 100 + '%'; box.style.top = it.y * 100 + '%'; };
+  const mover = () => {
+    const x = it.x, y = it.y;
+    return (dx, dy) => {
+      it.x = clamp(x + dx / W, 0, Math.max(0, 1 - box.offsetWidth / W));
+      it.y = clamp(y + dy / H, 0, Math.max(0, 1 - box.offsetHeight / H));
+      place();
+    };
+  };
+  const remove = () => { items = items.filter(i => i !== it); box.remove(); };
+  place();
+  if (it.type === 'sig') {
+    box.style.width = it.w * 100 + '%';
+    node('img', '', box).src = it.src;
+    node('button', 'del', box, '✕').onclick = remove;
+    const grip = node('div', 'grip', box, '⤡');
+    drag(box, mover);
+    drag(grip, () => {
+      const w = it.w * W, r = it.ratio;
+      return (dx, dy) => {
+        const max = Math.min((1 - it.x) * W, (1 - it.y) * H / r);
+        it.w = clamp(w + (dx + dy * r) / (1 + r * r), Math.min(40, max), max) / W;
+        box.style.width = it.w * 100 + '%';
+      };
+    });
+  } else {
+    const tools = node('div', 'tools', box);
+    drag(node('span', '', tools, '✥'), mover);
+    const edit = node('div', 'edit', box, it.text);
+    const size = () => edit.style.fontSize = it.size * W + 'px';
+    [['A−', .9], ['A+', 1.1]].forEach(([label, k]) =>
+      node('button', '', tools, label).onclick = () => { it.size = clamp(it.size * k, .012, .1); size(); });
+    node('button', '', tools, '✕').onclick = remove;
+    edit.contentEditable = 'true';
+    edit.oninput = () => it.text = edit.innerText.replace(/\n$/, '');
+    size();
+  }
+}
+
+function add(it) {
+  const m = $('main'), H = $('page').clientHeight;
+  it.page = current; it.x = .2;
+  it.y = clamp((m.scrollTop + 60) / H, 0, .8);
+  items.push(it); show(it);
+}
+$('addText').onclick = () => add({type: 'text', text: 'Votre texte', size: .03});
+
+const pad = new SignaturePad($('pad'), {minWidth: 1, maxWidth: 3, penColor: '#0b2a6f'});
+$('sign').onclick = () => {
+  $('signBox').showModal();
+  const c = $('pad'), r = Math.max(devicePixelRatio || 1, 2);
+  c.width = c.offsetWidth * r; c.height = c.offsetHeight * r;
+  c.getContext('2d').scale(r, r);
+  pad.clear();
+};
+$('clear').onclick = () => pad.clear();
+$('cancel').onclick = () => $('signBox').close();
+$('insert').onclick = () => {
+  if (pad.isEmpty()) return alert('Signez avant d’insérer.');
+  const c = $('pad'), d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+  let l = c.width, t = c.height, r = 0, b = 0;
+  for (let y = 0; y < c.height; y++)
+    for (let x = 0; x < c.width; x++)
+      if (d[(y * c.width + x) * 4 + 3]) {
+        l = Math.min(l, x); r = Math.max(r, x); t = Math.min(t, y); b = Math.max(b, y);
+      }
+  const out = document.createElement('canvas');
+  out.width = r - l + 1; out.height = b - t + 1;
+  out.getContext('2d').drawImage(c, l, t, out.width, out.height, 0, 0, out.width, out.height);
+  $('signBox').close();
+  const ratio = out.height / out.width;
+  const page = $('page');
+  const w = Math.min(.4, .18 * page.clientHeight / (ratio * page.clientWidth));
+  add({type: 'sig', src: out.toDataURL('image/png'), ratio, w});
+};
+
+// Le texte devient une image nette : accents et symboles sont conservés
+function textImage(text) {
+  const f = 80, c = document.createElement('canvas'), x = c.getContext('2d');
+  const lines = text.split('\n'), font = f + 'px Arial, Helvetica, sans-serif';
+  x.font = font;
+  c.width = Math.ceil(Math.max(...lines.map(s => x.measureText(s).width))) || 1;
+  c.height = Math.ceil(lines.length * f * 1.2);
+  x.font = font; x.textBaseline = 'middle';
+  lines.forEach((s, i) => x.fillText(s, 0, (i + .5) * f * 1.2));
+  return {src: c.toDataURL('image/png'), w: c.width / f, h: c.height / f};
+}
+
+$('done').onclick = async () => {
+  $('done').disabled = true;
+  try {
+    const doc = await PDFLib.PDFDocument.load(bytes.slice());
+    for (const it of items) {
+      if (it.type === 'text' && !it.text.trim()) continue;
+      const view = (await pdf.getPage(it.page)).getViewport({scale: 1});
+      let src = it.src, w, h;
+      if (it.type === 'sig') {
+        w = it.w * view.width; h = w * it.ratio;
+      } else {
+        const t = textImage(it.text), s = it.size * view.width;
+        src = t.src; w = t.w * s; h = t.h * s;
+      }
+      // Gère l'origine, le recadrage et la rotation de la page
+      const [x, y] = view.convertToPdfPoint(it.x * view.width, it.y * view.height + h);
+      doc.getPage(it.page - 1).drawImage(await doc.embedPng(src),
+        {x, y, width: w, height: h, rotate: PDFLib.degrees(view.rotation)});
+    }
+    output = new File([await doc.save()], name.replace(/\.pdf$/i, '') + '-signe.pdf', {type: 'application/pdf'});
+    $('share').hidden = !(navigator.canShare && navigator.canShare({files: [output]}));
+    $('outBox').showModal();
+  } catch (err) {
+    alert('Export impossible (PDF protégé ou endommagé ?) : ' + err.message);
+  }
+  $('done').disabled = false;
+};
+
+$('download').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(output); a.download = output.name;
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+};
+$('share').onclick = () => navigator.share({files: [output]}).catch(() => {});
+$('close').onclick = () => $('outBox').close();
+$('printBtn').onclick = async () => {
+  $('printBtn').disabled = true;
+  try {
+    const doc = await openPdf(new Uint8Array(await output.arrayBuffer()));
+    $('print').replaceChildren();
+    for (let n = 1; n <= doc.numPages; n++) {
+      const p = await doc.getPage(n), vp = p.getViewport({scale: 2});
+      const c = document.createElement('canvas');
+      c.width = vp.width; c.height = vp.height;
+      await p.render({canvasContext: c.getContext('2d'), viewport: vp, intent: 'print'}).promise;
+      const img = new Image(); img.src = c.toDataURL('image/jpeg', .92);
+      await img.decode(); $('print').append(img);
+    }
+    $('outBox').close();
+    window.print();
+  } catch (err) { alert('Impression impossible : ' + err.message); }
+  $('printBtn').disabled = false;
+};
+
+// Icône pour iPhone
+const icon = document.createElement('canvas');
+icon.width = icon.height = 180;
+const g = icon.getContext('2d');
+g.fillStyle = '#173f5f'; g.fillRect(0, 0, 180, 180);
+g.fillStyle = '#fff'; g.font = '110px serif'; g.textAlign = 'center'; g.fillText('✍', 90, 130);
+$('appleIcon').href = icon.toDataURL();
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>
